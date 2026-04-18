@@ -1,10 +1,11 @@
 use std::fs;
 use std::io::Read as IoRead;
 use std::path::Path;
+use std::time::UNIX_EPOCH;
 
 use calamine::{open_workbook_auto, Data, Reader};
 
-use crate::types::wiki::FileNode;
+use crate::types::wiki::{FileNode, SourceDocumentState};
 
 /// Known binary formats that need special extraction
 const OFFICE_EXTS: &[&str] = &["docx", "pptx", "xlsx", "odt", "ods", "odp"];
@@ -16,6 +17,11 @@ const MEDIA_EXTS: &[&str] = &[
     "m4a", "wma",
 ];
 const LEGACY_DOC_EXTS: &[&str] = &["doc", "xls", "ppt", "pages", "numbers", "key", "epub"];
+const AUTO_INGEST_EXTS: &[&str] = &[
+    "md", "mdx", "txt", "rtf", "pdf", "html", "htm", "xml", "docx", "xlsx", "xls", "pptx",
+    "odt", "ods", "odp", "json", "jsonl", "csv", "tsv", "yaml", "yml", "ndjson", "py", "js",
+    "ts", "jsx", "tsx", "rs", "go", "java", "c", "cpp", "h", "rb", "php", "swift", "sql", "sh",
+];
 
 #[tauri::command]
 pub fn read_file(path: String) -> Result<String, String> {
@@ -701,6 +707,27 @@ pub fn list_directory(path: String) -> Result<Vec<FileNode>, String> {
     Ok(nodes)
 }
 
+#[tauri::command]
+pub fn list_source_documents(project_path: String) -> Result<Vec<SourceDocumentState>, String> {
+    let project = Path::new(&project_path);
+    if !project.exists() {
+        return Err(format!("Path does not exist: '{}'", project_path));
+    }
+    if !project.is_dir() {
+        return Err(format!("Path is not a directory: '{}'", project_path));
+    }
+
+    let source_root = project.join("raw").join("sources");
+    if !source_root.exists() || !source_root.is_dir() {
+        return Ok(vec![]);
+    }
+
+    let mut states = Vec::new();
+    collect_source_documents(project, &source_root, &mut states)?;
+    states.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(states)
+}
+
 fn build_tree(dir: &Path, depth: usize, max_depth: usize) -> Result<Vec<FileNode>, String> {
     if depth >= max_depth {
         return Ok(vec![]);
@@ -757,6 +784,63 @@ fn build_tree(dir: &Path, depth: usize, max_depth: usize) -> Result<Vec<FileNode
     }
 
     Ok(nodes)
+}
+
+fn collect_source_documents(
+    project_root: &Path,
+    dir: &Path,
+    results: &mut Vec<SourceDocumentState>,
+) -> Result<(), String> {
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("Failed to read directory '{}': {}", dir.display(), e))?;
+
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("Dir entry error: {}", e))?;
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+
+        if name.starts_with('.') || name == ".cache" {
+            continue;
+        }
+
+        if path.is_dir() {
+            collect_source_documents(project_root, &path, results)?;
+            continue;
+        }
+
+        let ext = path
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        if !AUTO_INGEST_EXTS.contains(&ext.as_str()) {
+            continue;
+        }
+
+        let metadata = fs::metadata(&path)
+            .map_err(|e| format!("Failed to read metadata for '{}': {}", path.display(), e))?;
+        let modified_ms = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map(|duration| duration.as_millis() as u64)
+            .unwrap_or(0);
+        let relative_path = path
+            .strip_prefix(project_root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+
+        results.push(SourceDocumentState {
+            path: path.to_string_lossy().to_string(),
+            relative_path,
+            modified_ms,
+            size: metadata.len(),
+        });
+    }
+
+    Ok(())
 }
 
 #[tauri::command]

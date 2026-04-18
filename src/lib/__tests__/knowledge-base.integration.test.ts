@@ -67,6 +67,9 @@ describe("knowledge base tauri wrapper", () => {
           score_threshold: 0.2,
         },
         rewrite_query: true,
+        extensions: {
+          allowed_path_prefixes: ["raw/sources/shrimps/demo-user"],
+        },
       },
       {
         retrievalMode: "hybrid",
@@ -91,6 +94,7 @@ describe("knowledge base tauri wrapper", () => {
         },
         rewrite_query: true,
         extensions: {
+          allowed_path_prefixes: ["raw/sources/shrimps/demo-user"],
           retrieval_mode: "hybrid",
           embedding_config: {
             enabled: true,

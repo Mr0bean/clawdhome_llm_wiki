@@ -1,9 +1,12 @@
 #[cfg(unix)]
+use std::process::Command;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tiny_http::{Header, Method, Request, Response, Server};
 
@@ -17,6 +20,7 @@ use std::path::{Path, PathBuf};
 static CURRENT_PROJECT: Mutex<String> = Mutex::new(String::new());
 static ALL_PROJECTS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new()); // (name, path)
 static PENDING_CLIPS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new()); // (projectPath, filePath)
+static PENDING_INGEST_REQUESTS: Mutex<Vec<PendingIngestRequest>> = Mutex::new(Vec::new());
 static KNOWLEDGE_BASE_READY: AtomicBool = AtomicBool::new(false);
 static KNOWLEDGE_BASE_READY_REASON: Mutex<String> = Mutex::new(String::new());
 
@@ -38,6 +42,40 @@ const KNOWLEDGE_BASE_HEARTBEAT_SOCKET_NAME: &str = "knowledge-base-heartbeat.soc
 
 static SERVICE_START_TIME: OnceLock<std::time::Instant> = OnceLock::new();
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingIngestRequest {
+    #[serde(rename = "projectPath")]
+    pub project_path: String,
+    #[serde(rename = "sourcePath")]
+    pub source_path: String,
+    #[serde(rename = "debounceMs")]
+    pub debounce_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct HttpKnowledgeBaseIngestPayload {
+    #[serde(rename = "projectPath")]
+    project_path: Option<String>,
+    #[serde(rename = "sourcePath")]
+    source_path: Option<String>,
+    #[serde(rename = "sourcePaths")]
+    source_paths: Option<Vec<String>>,
+    #[serde(rename = "debounceMs")]
+    debounce_ms: Option<u64>,
+    reason: Option<String>,
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone)]
+struct KnowledgeBaseRuntimeSecurity {
+    dir_mode: u32,
+    file_mode: u32,
+    group: Option<String>,
+    mode_label: &'static str,
+}
+
 /// Get current daemon status as a string
 pub fn get_daemon_status() -> &'static str {
     match DAEMON_STATUS.load(Ordering::Relaxed) {
@@ -53,6 +91,26 @@ pub fn start_clip_server() {
     start_tcp_clip_server();
     start_knowledge_base_socket_server();
     start_knowledge_base_heartbeat_socket_server();
+}
+
+pub fn take_pending_ingest_requests(project_path: Option<&str>) -> Vec<PendingIngestRequest> {
+    let mut pending = PENDING_INGEST_REQUESTS.lock().unwrap();
+    match project_path {
+        Some(project_path) => {
+            let mut matched = Vec::new();
+            let mut remaining = Vec::new();
+            for request in pending.drain(..) {
+                if request.project_path == project_path {
+                    matched.push(request);
+                } else {
+                    remaining.push(request);
+                }
+            }
+            *pending = remaining;
+            matched
+        }
+        None => std::mem::take(&mut *pending),
+    }
 }
 
 #[cfg(unix)]
@@ -178,7 +236,8 @@ fn start_tcp_clip_server() {
                     },
                     (&Method::Post, "/knowledge-base/query")
                     | (&Method::Post, "/vector_stores/search")
-                    | (&Method::Post, "/knowledge-base/document") => {
+                    | (&Method::Post, "/knowledge-base/document")
+                    | (&Method::Post, "/knowledge-base/ingest") => {
                         #[cfg(unix)]
                         {
                             respond(
@@ -341,7 +400,8 @@ fn start_knowledge_base_socket_server() {
                     },
                     (&Method::Post, "/knowledge-base/query")
                     | (&Method::Post, "/vector_stores/search")
-                    | (&Method::Post, "/knowledge-base/document") => {
+                    | (&Method::Post, "/knowledge-base/document")
+                    | (&Method::Post, "/knowledge-base/ingest") => {
                         match read_request_body(&mut request) {
                             Ok(body) => {
                                 let (status, response_body) =
@@ -591,6 +651,10 @@ fn knowledge_base_http_response(endpoint: &str, body: &str) -> (u16, String) {
     };
 
     match endpoint {
+        "/knowledge-base/ingest" => match handle_ingest_trigger(body, fallback_project) {
+            Ok(result) => (200, result),
+            Err(error) => (error.status, error_body(error.message)),
+        },
         "/knowledge-base/document" => {
             match crate::commands::knowledge_base::handle_http_document(body, fallback_project) {
                 Ok(result) => match serde_json::to_string(&result) {
@@ -713,7 +777,56 @@ fn knowledge_base_runtime_dir() -> PathBuf {
 }
 
 #[cfg(unix)]
+fn knowledge_base_runtime_security() -> KnowledgeBaseRuntimeSecurity {
+    let group = std::env::var("LLM_WIKI_KB_RUNTIME_GROUP")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+
+    if let Some(group) = group {
+        KnowledgeBaseRuntimeSecurity {
+            dir_mode: 0o770,
+            file_mode: 0o660,
+            group: Some(group),
+            mode_label: "group_shared",
+        }
+    } else {
+        KnowledgeBaseRuntimeSecurity {
+            dir_mode: 0o700,
+            file_mode: 0o600,
+            group: None,
+            mode_label: "private",
+        }
+    }
+}
+
+#[cfg(unix)]
+fn apply_runtime_group(path: &Path, group: Option<&str>) -> Result<(), String> {
+    let Some(group) = group else {
+        return Ok(());
+    };
+
+    let output = Command::new("/usr/bin/chgrp")
+        .arg(group)
+        .arg(path)
+        .output()
+        .map_err(|error| format!("Failed to invoke chgrp for '{}': {}", path.display(), error))?;
+
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "Failed to assign group '{}' to '{}': {}",
+            group,
+            path.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+}
+
+#[cfg(unix)]
 fn prepare_knowledge_base_socket(socket_path: &Path) -> Result<(), String> {
+    let security = knowledge_base_runtime_security();
     let runtime_dir = socket_path.parent().ok_or_else(|| {
         format!(
             "Socket path '{}' has no parent directory",
@@ -723,13 +836,16 @@ fn prepare_knowledge_base_socket(socket_path: &Path) -> Result<(), String> {
 
     fs::create_dir_all(runtime_dir)
         .map_err(|error| format!("Failed to create '{}': {}", runtime_dir.display(), error))?;
-    fs::set_permissions(runtime_dir, fs::Permissions::from_mode(0o700)).map_err(|error| {
-        format!(
-            "Failed to set private permissions on '{}': {}",
-            runtime_dir.display(),
-            error
-        )
-    })?;
+    apply_runtime_group(runtime_dir, security.group.as_deref())?;
+    fs::set_permissions(runtime_dir, fs::Permissions::from_mode(security.dir_mode)).map_err(
+        |error| {
+            format!(
+                "Failed to set runtime permissions on '{}': {}",
+                runtime_dir.display(),
+                error
+            )
+        },
+    )?;
 
     if socket_path.exists() {
         fs::remove_file(socket_path).map_err(|error| {
@@ -746,19 +862,24 @@ fn prepare_knowledge_base_socket(socket_path: &Path) -> Result<(), String> {
 
 #[cfg(unix)]
 fn tighten_socket_permissions(socket_path: &Path) -> Result<(), String> {
-    fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600)).map_err(|error| {
-        format!(
-            "Failed to set private permissions on '{}': {}",
-            socket_path.display(),
-            error
-        )
-    })
+    let security = knowledge_base_runtime_security();
+    apply_runtime_group(socket_path, security.group.as_deref())?;
+    fs::set_permissions(socket_path, fs::Permissions::from_mode(security.file_mode)).map_err(
+        |error| {
+            format!(
+                "Failed to set socket permissions on '{}': {}",
+                socket_path.display(),
+                error
+            )
+        },
+    )
 }
 
 #[cfg(unix)]
 fn write_socket_info_file(socket_path: &Path) -> Result<(), String> {
     let info_path = knowledge_base_socket_info_path();
     let (ready, reason, status) = knowledge_base_readiness();
+    let security = knowledge_base_runtime_security();
     let info = json!({
         "transport": "http+unix",
         "socketPath": socket_path.to_string_lossy(),
@@ -766,6 +887,7 @@ fn write_socket_info_file(socket_path: &Path) -> Result<(), String> {
         "projectEndpoint": "/project",
         "searchEndpoint": "/vector_stores/search",
         "searchAliases": ["/knowledge-base/query"],
+        "ingestEndpoint": "/knowledge-base/ingest",
         "documentEndpoint": "/knowledge-base/document",
         "heartbeatSocketPath": knowledge_base_heartbeat_socket_path().to_string_lossy(),
         "healthEndpoint": "/health",
@@ -773,8 +895,10 @@ fn write_socket_info_file(socket_path: &Path) -> Result<(), String> {
         "status": status,
         "reason": reason,
         "security": {
-            "socketDirMode": "0700",
-            "socketFileMode": "0600",
+            "runtimeMode": security.mode_label,
+            "runtimeGroup": security.group,
+            "socketDirMode": format!("{:04o}", security.dir_mode),
+            "socketFileMode": format!("{:04o}", security.file_mode),
             "knowledgeBaseTcp": "disabled_on_unix"
         }
     });
@@ -786,13 +910,16 @@ fn write_socket_info_file(socket_path: &Path) -> Result<(), String> {
             error
         )
     })?;
-    fs::set_permissions(&info_path, fs::Permissions::from_mode(0o600)).map_err(|error| {
-        format!(
-            "Failed to set private permissions on '{}': {}",
-            info_path.display(),
-            error
-        )
-    })
+    apply_runtime_group(&info_path, security.group.as_deref())?;
+    fs::set_permissions(&info_path, fs::Permissions::from_mode(security.file_mode)).map_err(
+        |error| {
+            format!(
+                "Failed to set info file permissions on '{}': {}",
+                info_path.display(),
+                error
+            )
+        },
+    )
 }
 
 #[cfg(unix)]
@@ -822,6 +949,94 @@ fn heartbeat_status_body(socket_path: &Path) -> (u16, String) {
         })
         .to_string(),
     )
+}
+
+fn handle_ingest_trigger(
+    body: &str,
+    fallback_project_path: Option<&str>,
+) -> Result<String, crate::commands::knowledge_base::HttpQueryError> {
+    let payload: HttpKnowledgeBaseIngestPayload =
+        serde_json::from_str(body).map_err(|error| crate::commands::knowledge_base::HttpQueryError {
+            status: 400,
+            message: format!("Invalid JSON: {error}"),
+        })?;
+
+    let project_path = payload
+        .project_path
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| fallback_project_path.map(|value| value.to_string()))
+        .ok_or_else(|| crate::commands::knowledge_base::HttpQueryError {
+            status: 400,
+            message: "projectPath is required (set via POST /project or include in request body)"
+                .to_string(),
+        })?;
+
+    crate::commands::knowledge_base::validate_project_path_input(&project_path).map_err(
+        |message| crate::commands::knowledge_base::HttpQueryError {
+            status: 400,
+            message,
+        },
+    )?;
+
+    let raw_sources = payload
+        .source_paths
+        .unwrap_or_default()
+        .into_iter()
+        .chain(payload.source_path.into_iter())
+        .filter(|value| !value.trim().is_empty())
+        .collect::<Vec<_>>();
+
+    if raw_sources.is_empty() {
+        return Err(crate::commands::knowledge_base::HttpQueryError {
+            status: 400,
+            message: "sourcePath or sourcePaths is required".to_string(),
+        });
+    }
+
+    let debounce_ms = payload.debounce_ms.unwrap_or(2500).clamp(200, 30_000);
+    let mut accepted = Vec::new();
+    for source_path in raw_sources {
+        let normalized_source_path =
+            crate::commands::knowledge_base::normalize_ingest_source_path_input(
+                &project_path,
+                &source_path,
+            )
+            .map_err(|message| crate::commands::knowledge_base::HttpQueryError {
+                status: 400,
+                message,
+            })?;
+
+        accepted.push(PendingIngestRequest {
+            project_path: project_path.clone(),
+            source_path: normalized_source_path,
+            debounce_ms,
+            reason: payload.reason.clone(),
+        });
+    }
+
+    queue_pending_ingest_requests(&accepted);
+
+    Ok(json!({
+        "ok": true,
+        "queued": accepted.len(),
+        "projectPath": project_path,
+        "debounceMs": debounce_ms,
+        "requests": accepted,
+    })
+    .to_string())
+}
+
+fn queue_pending_ingest_requests(requests: &[PendingIngestRequest]) {
+    let mut pending = PENDING_INGEST_REQUESTS.lock().unwrap();
+    for request in requests {
+        if let Some(existing) = pending.iter_mut().find(|value| {
+            value.project_path == request.project_path && value.source_path == request.source_path
+        }) {
+            *existing = request.clone();
+        } else {
+            pending.push(request.clone());
+        }
+    }
 }
 
 fn handle_set_project(body: &str) -> String {

@@ -15,3 +15,17 @@ export interface WikiPage {
   content: string
   frontmatter: Record<string, unknown>
 }
+
+export interface SourceDocumentState {
+  path: string
+  relativePath: string
+  modifiedMs: number
+  size: number
+}
+
+export interface PendingIngestRequest {
+  projectPath: string
+  sourcePath: string
+  debounceMs: number
+  reason?: string
+}

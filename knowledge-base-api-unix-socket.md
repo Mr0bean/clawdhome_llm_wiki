@@ -70,6 +70,7 @@ metadata 实际结构：
   "projectEndpoint": "/project",
   "searchEndpoint": "/vector_stores/search",
   "searchAliases": ["/knowledge-base/query"],
+  "ingestEndpoint": "/knowledge-base/ingest",
   "documentEndpoint": "/knowledge-base/document",
   "heartbeatSocketPath": "/Users/name/.llm-wiki/run/knowledge-base-heartbeat.sock",
   "healthEndpoint": "/health",
@@ -84,6 +85,7 @@ metadata 实际结构：
 ### 4.1 主 socket canonical endpoint
 
 - `POST /vector_stores/search`
+- `POST /knowledge-base/ingest`
 - `POST /knowledge-base/document`
 - `GET /status`
 - `GET /project`
@@ -123,6 +125,7 @@ metadata 实际结构：
 
 - `/health`：1s ~ 2s
 - `/status`：1s ~ 2s
+- `/knowledge-base/ingest`：1s ~ 5s
 - `/vector_stores/search`：5s ~ 20s
 - `/knowledge-base/document`：5s ~ 20s
 - 语义检索开启时，如果 embedding endpoint 在远端，建议 15s 以上
@@ -276,6 +279,103 @@ Endpoint：
 - `summary`：结果摘要，不是全文
 - `rag_related_info`：RAG 高亮摘要，不是全文
 - `attributes.retrieval_mode`：最终命中模式，可能是 `keyword`、`vector`、`hybrid`
+
+### 6.7 增量触发与自动更新
+
+知识库支持两类“增量更新”入口：
+
+1. 主动触发：`POST /knowledge-base/ingest`
+2. 被动检测：前端 watcher 周期扫描 `raw/sources/**`
+
+行为约定：
+
+- `POST /knowledge-base/ingest` 只负责登记“某些源文件需要重新抽取”
+- 真正的入队和执行仍由应用内 ingest 队列完成
+- 同一路径的重复触发会合并，最后一次 `debounceMs` 和 `reason` 会覆盖前一次
+- 前端 watcher 也会检测文件创建和修改，并在防抖后自动重新入队
+- 只有“当前打开项目”对应的 watcher 会消费这些触发请求
+- 默认防抖窗口是 `2500ms`
+- `debounceMs` 取值会被服务端钳制到 `200..30000ms`
+
+适用场景：
+
+- 外部工具写入新文档后，希望立即触发知识抽取
+- 同一文档在短时间内被连续保存，希望只做一次重建
+- 通过软链挂载到 `raw/sources/` 的真实文件被外部编辑器修改
+
+### 6.8 `POST /knowledge-base/ingest`
+
+用途：
+
+- 主动请求知识库对指定 source 文件做增量更新
+
+请求体：
+
+```json
+{
+  "projectPath": "/absolute/path/to/project",
+  "sourcePath": "/absolute/path/to/project/raw/sources/shrimps/copilot_agent/note.md",
+  "debounceMs": 1500,
+  "reason": "save_note_to_kb"
+}
+```
+
+也支持批量：
+
+```json
+{
+  "projectPath": "/absolute/path/to/project",
+  "sourcePaths": [
+    "/absolute/path/to/project/raw/sources/a.md",
+    "/absolute/path/to/project/raw/sources/b.md"
+  ],
+  "debounceMs": 2500,
+  "reason": "bulk_sync"
+}
+```
+
+字段约束：
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---:|---|
+| `projectPath` | `string` | 是 | 知识库项目根目录 |
+| `sourcePath` | `string` | 条件必填 | 单文件绝对路径 |
+| `sourcePaths` | `string[]` | 条件必填 | 多文件绝对路径 |
+| `debounceMs` | `number` | 否 | 默认 `2500`，最终范围 `200..30000` |
+| `reason` | `string` | 否 | 触发原因，供调试和日志使用 |
+
+请求约束：
+
+- `sourcePath` 和 `sourcePaths` 至少传一个
+- 每个 source 必须是文件，不可传目录
+- 每个 source 必须位于当前项目的 `raw/sources/` 之内
+- 允许传软链映射后的真实路径，也允许传项目视图路径；服务端会统一归一化
+
+成功响应：
+
+```json
+{
+  "ok": true,
+  "queued": 1,
+  "projectPath": "/absolute/path/to/project",
+  "debounceMs": 1500,
+  "requests": [
+    {
+      "projectPath": "/absolute/path/to/project",
+      "sourcePath": "/absolute/path/to/project/raw/sources/shrimps/copilot_agent/note.md",
+      "debounceMs": 1500,
+      "reason": "save_note_to_kb"
+    }
+  ]
+}
+```
+
+响应语义：
+
+- `queued` 表示这次接受了多少条触发请求
+- 它不表示抽取已经完成，只表示请求已登记
+- 后续真正执行由 ingest 队列异步完成
+- 如果同一路径此前已有待处理触发，请求会被更新而不是重复堆积
 
 ## 7. 文档接口规范
 
@@ -553,6 +653,51 @@ Endpoint：
 - 改为 `curl --unix-socket ...`
 - Node 侧改用 `http.request({ socketPath, ... })`
 
+#### 9. `sourcePath or sourcePaths is required`
+
+原因：
+
+- 调用了 `/knowledge-base/ingest`
+- 但没有传 `sourcePath` 或 `sourcePaths`
+
+处理：
+
+- 单文件触发时传 `sourcePath`
+- 多文件触发时传 `sourcePaths`
+
+#### 10. `sourcePath does not exist`
+
+原因：
+
+- 触发时传了不存在的真实文件路径
+
+处理：
+
+- 先确保文件已经真正落盘
+- 再调用 `/knowledge-base/ingest`
+
+#### 11. `sourcePath is not a file`
+
+原因：
+
+- 传入的是目录路径，不是文件路径
+
+处理：
+
+- 改为传具体文件
+
+#### 12. `sourcePath must be inside project raw/sources`
+
+原因：
+
+- 触发路径不在当前项目的 `raw/sources/` 树下
+- 或路径归一化后落到了项目外部
+
+处理：
+
+- 只对项目内的 source 文件调用增量触发
+- 如果你使用了软链目录，传项目视图路径或真实落点路径都可以，但最终必须映射回 `raw/sources/`
+
 ## 10. 注意事项
 
 ### 10.1 不建议把 `POST /project` 当成强依赖
@@ -614,6 +759,21 @@ Endpoint：
 - 接入方自行设置超时与重试
 - 语义检索失败时，可降级到 `keyword`
 
+### 10.6 自动更新依赖应用内 watcher 处于运行状态
+
+现状：
+
+- `/knowledge-base/ingest` 只负责登记待处理源文件
+- 真正把触发请求转成 ingest 队列任务的是应用内 watcher
+- 直接修改 `raw/sources/` 文件的“自动重建”也依赖同一个 watcher
+- 当前实现只会处理“当前打开项目”的增量触发请求
+
+建议：
+
+- 如果你需要自动抽取，确保 LLM Wiki 主应用处于运行状态，并且目标项目就是当前打开项目
+- 纯后台只发 `/knowledge-base/ingest`，但应用未运行，或当前打开的是别的项目时，请求都不会推进到实际抽取
+- 需要立即抽取时，建议同时先做 `GET /health`
+
 ## 11. 推荐调用顺序
 
 ### 11.1 稳定接入顺序
@@ -657,14 +817,28 @@ curl --unix-socket "$HOME/.llm-wiki/run/knowledge-base-api.sock" \
   }'
 ```
 
-### 12.3 curl 探活
+### 12.3 curl 触发增量抽取
+
+```bash
+curl --unix-socket "$HOME/.llm-wiki/run/knowledge-base-api.sock" \
+  -H 'Content-Type: application/json' \
+  -X POST http://localhost/knowledge-base/ingest \
+  -d '{
+    "projectPath": "/absolute/path/to/project",
+    "sourcePath": "/absolute/path/to/project/raw/sources/shrimps/copilot_agent/note.md",
+    "debounceMs": 1500,
+    "reason": "save_note_to_kb"
+  }'
+```
+
+### 12.4 curl 探活
 
 ```bash
 curl --unix-socket "$HOME/.llm-wiki/run/knowledge-base-heartbeat.sock" \
   http://localhost/health
 ```
 
-### 12.4 Node.js
+### 12.5 Node.js
 
 ```ts
 import http from "node:http"
@@ -703,7 +877,7 @@ req.write(body)
 req.end()
 ```
 
-### 12.5 Python
+### 12.6 Python
 
 ```python
 import json

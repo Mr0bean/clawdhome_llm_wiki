@@ -5,10 +5,11 @@ import { useWikiStore } from "@/stores/wiki-store"
 import { useReviewStore } from "@/stores/review-store"
 import { useChatStore } from "@/stores/chat-store"
 import { listDirectory, openProject } from "@/commands/fs"
-import { getLastProject, getRecentProjects, saveLastProject, loadLlmConfig, loadLanguage, loadSearchApiConfig, loadEmbeddingConfig } from "@/lib/project-store"
+import { getLastProject, getRecentProjects, saveLastProject, loadLlmConfig, loadLanguage, loadSearchApiConfig, loadEmbeddingConfig, saveLanguage } from "@/lib/project-store"
 import { loadReviewItems, loadChatHistory } from "@/lib/persist"
 import { setupAutoSave } from "@/lib/auto-save"
 import { startClipWatcher } from "@/lib/clip-watcher"
+import { startSourceIngestWatcher, stopSourceIngestWatcher } from "@/lib/source-ingest-watcher"
 import { AppLayout } from "@/components/layout/app-layout"
 import { WelcomeScreen } from "@/components/project/welcome-screen"
 import { CreateProjectDialog } from "@/components/project/create-project-dialog"
@@ -29,6 +30,18 @@ function App() {
     startClipWatcher()
   }, [])
 
+  useEffect(() => {
+    if (!project?.path) {
+      stopSourceIngestWatcher()
+      return
+    }
+
+    startSourceIngestWatcher(project.path)
+    return () => {
+      stopSourceIngestWatcher()
+    }
+  }, [project?.path])
+
   // Auto-open last project on startup
   useEffect(() => {
     async function init() {
@@ -48,6 +61,9 @@ function App() {
         const savedLang = await loadLanguage()
         if (savedLang) {
           await i18n.changeLanguage(savedLang)
+        } else {
+          await i18n.changeLanguage("zh")
+          await saveLanguage("zh")
         }
         const lastProject = await getLastProject()
         if (lastProject) {

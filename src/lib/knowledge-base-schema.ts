@@ -25,6 +25,7 @@ export interface KnowledgeBaseEmbeddingConfig {
 export interface KnowledgeBaseQueryExtensions {
   retrieval_mode?: "keyword" | "vector" | "hybrid"
   embedding_config?: KnowledgeBaseEmbeddingConfig
+  allowed_path_prefixes?: string[]
 }
 
 export interface KnowledgeBaseQueryRequest {
@@ -82,6 +83,9 @@ export interface KnowledgeBaseDocumentRequest {
   source?: "wiki" | "raw" | string
   max_related_items?: number
   include_related_content?: boolean
+  extensions?: {
+    allowed_path_prefixes?: string[]
+  }
 }
 
 export interface KnowledgeBaseDocumentAttributes {

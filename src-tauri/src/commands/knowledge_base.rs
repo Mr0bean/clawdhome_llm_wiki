@@ -87,6 +87,12 @@ pub struct KnowledgeBaseEmbeddingConfig {
 pub struct KnowledgeBaseQueryExtensions {
     pub retrieval_mode: Option<String>,
     pub embedding_config: Option<KnowledgeBaseEmbeddingConfig>,
+    pub allowed_path_prefixes: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct KnowledgeBaseDocumentExtensions {
+    pub allowed_path_prefixes: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -131,6 +137,7 @@ pub struct KnowledgeBaseDocumentRequest {
     pub source: Option<String>,
     pub max_related_items: Option<usize>,
     pub include_related_content: Option<bool>,
+    pub extensions: Option<KnowledgeBaseDocumentExtensions>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -365,6 +372,57 @@ pub fn validate_project_path_input(project_path: &str) -> Result<(), String> {
     validate_project_path(project_path).map_err(|error| error.message)
 }
 
+pub fn normalize_ingest_source_path_input(
+    project_path: &str,
+    source_path: &str,
+) -> Result<String, String> {
+    validate_project_path(project_path).map_err(|error| error.message.clone())?;
+
+    let trimmed = source_path.trim();
+    if trimmed.is_empty() {
+        return Err("sourcePath is required".to_string());
+    }
+
+    let project_root = Path::new(project_path);
+    let sources_root = project_root.join("raw").join("sources");
+    let candidate = if Path::new(trimmed).is_absolute() {
+        PathBuf::from(trimmed)
+    } else {
+        project_root.join(trimmed)
+    };
+
+    if !candidate.exists() {
+        return Err(format!("sourcePath does not exist: {}", candidate.display()));
+    }
+    if !candidate.is_file() {
+        return Err(format!("sourcePath is not a file: {}", candidate.display()));
+    }
+
+    let canonical_candidate = candidate.canonicalize().map_err(|error| {
+        format!(
+            "Failed to resolve sourcePath '{}': {}",
+            candidate.display(),
+            error
+        )
+    })?;
+    let canonical_sources_root = sources_root.canonicalize().map_err(|error| {
+        format!(
+            "Failed to resolve project sources root '{}': {}",
+            sources_root.display(),
+            error
+        )
+    })?;
+
+    if !canonical_candidate.starts_with(&canonical_sources_root) {
+        return Err(format!(
+            "sourcePath must be inside project raw/sources: {}",
+            candidate.display()
+        ));
+    }
+
+    Ok(candidate.to_string_lossy().to_string())
+}
+
 async fn query_knowledge_base_internal(
     project_path: &str,
     request: KnowledgeBaseQueryRequest,
@@ -391,6 +449,9 @@ async fn query_knowledge_base_internal(
             status: 500,
             message: error,
         })?;
+    let allowed_path_prefixes =
+        normalize_allowed_path_prefixes(project_path, request.extensions.as_ref());
+    let documents = filter_documents_by_allowed_prefixes(documents, &allowed_path_prefixes);
     let mut candidates: HashMap<String, CandidateResult> = HashMap::new();
 
     if retrieval_mode != RetrievalMode::Vector {
@@ -458,6 +519,9 @@ fn get_knowledge_base_document_internal(
             status: 500,
             message: error,
         })?;
+    let allowed_path_prefixes =
+        normalize_document_allowed_path_prefixes(project_path, request.extensions.as_ref());
+    let documents = filter_documents_by_allowed_prefixes(documents, &allowed_path_prefixes);
 
     let target = resolve_document_request(project_path, &documents, &request)?;
     let max_related_items = clamp_max_related_items(request.max_related_items);
@@ -1071,6 +1135,68 @@ fn normalize_embedding_config(
         endpoint: config.endpoint.trim().to_string(),
         api_key: config.api_key.clone(),
         model: config.model.trim().to_string(),
+    })
+}
+
+fn normalize_allowed_path_prefixes(
+    project_path: &str,
+    extensions: Option<&KnowledgeBaseQueryExtensions>,
+) -> Vec<String> {
+    extensions
+        .and_then(|value| value.allowed_path_prefixes.as_deref())
+        .map(|values| normalize_allowed_path_prefix_list(project_path, values))
+        .unwrap_or_default()
+}
+
+fn normalize_document_allowed_path_prefixes(
+    project_path: &str,
+    extensions: Option<&KnowledgeBaseDocumentExtensions>,
+) -> Vec<String> {
+    extensions
+        .and_then(|value| value.allowed_path_prefixes.as_deref())
+        .map(|values| normalize_allowed_path_prefix_list(project_path, values))
+        .unwrap_or_default()
+}
+
+fn normalize_allowed_path_prefix_list(project_path: &str, values: &[String]) -> Vec<String> {
+    let mut normalized = Vec::new();
+    let mut seen = HashSet::new();
+
+    for value in values {
+        let prefix = normalize_requested_document_path(project_path, value)
+            .trim_matches('/')
+            .to_string();
+        if prefix.is_empty() {
+            continue;
+        }
+        if seen.insert(prefix.clone()) {
+            normalized.push(prefix);
+        }
+    }
+
+    normalized
+}
+
+fn filter_documents_by_allowed_prefixes(
+    documents: Vec<KnowledgeBaseDocument>,
+    allowed_path_prefixes: &[String],
+) -> Vec<KnowledgeBaseDocument> {
+    if allowed_path_prefixes.is_empty() {
+        return documents;
+    }
+
+    documents
+        .into_iter()
+        .filter(|document| {
+            path_matches_allowed_prefixes(&document.relative_path, allowed_path_prefixes)
+        })
+        .collect()
+}
+
+fn path_matches_allowed_prefixes(path: &str, allowed_path_prefixes: &[String]) -> bool {
+    let normalized_path = normalize_path(path);
+    allowed_path_prefixes.iter().any(|prefix| {
+        normalized_path == *prefix || normalized_path.starts_with(&format!("{prefix}/"))
     })
 }
 
@@ -2311,5 +2437,85 @@ fn values_equal(left: &Value, right: &Value) -> bool {
             _ => false,
         },
         _ => left == right,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn real_demo_project_path() -> Option<String> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("local-data")
+            .join("borrowed-llmwiki")
+            .join("demo");
+        path.exists()
+            .then(|| normalize_path(path.to_string_lossy().as_ref()))
+    }
+
+    #[test]
+    fn allowed_path_prefixes_filter_documents_with_real_data() {
+        let Some(project_path) = real_demo_project_path() else {
+            return;
+        };
+
+        let documents = load_knowledge_base_documents(&project_path).expect("load should succeed");
+        if documents.is_empty() {
+            return;
+        }
+        let target = documents
+            .iter()
+            .find(|item| item.relative_path.contains('/'))
+            .cloned()
+            .unwrap_or_else(|| documents[0].clone());
+        let prefix = target.directory.clone();
+        let filtered =
+            filter_documents_by_allowed_prefixes(documents, std::slice::from_ref(&prefix));
+
+        assert!(!filtered.is_empty());
+        assert!(filtered.iter().all(|item| {
+            item.relative_path == prefix || item.relative_path.starts_with(&format!("{prefix}/"))
+        }));
+        assert!(filtered
+            .iter()
+            .any(|item| item.relative_path == target.relative_path));
+    }
+
+    #[test]
+    fn allowed_path_prefixes_block_document_reads_outside_scope() {
+        let Some(project_path) = real_demo_project_path() else {
+            return;
+        };
+
+        let documents = load_knowledge_base_documents(&project_path).expect("load should succeed");
+        if documents.is_empty() {
+            return;
+        }
+        let target = documents[0].clone();
+        let mismatched_prefix = if target.relative_path.starts_with("wiki/") {
+            "raw/sources".to_string()
+        } else {
+            "wiki".to_string()
+        };
+
+        let error = get_knowledge_base_document_internal(
+            &project_path,
+            KnowledgeBaseDocumentRequest {
+                file_id: Some(target.relative_path.clone()),
+                path: None,
+                filename: None,
+                directory: None,
+                source: None,
+                max_related_items: None,
+                include_related_content: None,
+                extensions: Some(KnowledgeBaseDocumentExtensions {
+                    allowed_path_prefixes: Some(vec![mismatched_prefix]),
+                }),
+            },
+        )
+        .expect_err("document lookup should be blocked");
+
+        assert_eq!(error.status, 404);
     }
 }
