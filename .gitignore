@@ -21,6 +21,7 @@ docs/
 
 # Benchmark and test data (local only)
 tests/
+local-data/
 
 # Editor directories and files
 .vscode/*

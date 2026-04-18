@@ -28,6 +28,8 @@ pub fn run() {
             commands::project::create_project,
             commands::project::open_project,
             clip_server_status,
+            commands::knowledge_base::knowledge_base_query,
+            commands::knowledge_base::knowledge_base_document,
             commands::vectorstore::vector_upsert,
             commands::vectorstore::vector_search,
             commands::vectorstore::vector_delete,
@@ -67,7 +69,11 @@ pub fn run() {
         .expect("error while building tauri application")
         .run(|app, event| {
             #[cfg(target_os = "macos")]
-            if let tauri::RunEvent::Reopen { has_visible_windows, .. } = event {
+            if let tauri::RunEvent::Reopen {
+                has_visible_windows,
+                ..
+            } = event
+            {
                 if !has_visible_windows {
                     use tauri::Manager;
                     if let Some(window) = app.get_webview_window("main") {
