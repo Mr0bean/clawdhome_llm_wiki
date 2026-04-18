@@ -374,13 +374,23 @@ LLM Wiki 是一个跨平台桌面应用，能将你的文档自动转化为有�
 ### 从源码构建
 
 ```bash
-# 前置条件：Node.js 20+, Rust 1.70+
+# 前置条件：Node.js 20+, Rust 1.91+
 git clone https://github.com/nashsu/llm_wiki.git
 cd llm_wiki
-npm install
+npm ci
 npm run tauri dev      # 开发模式
 npm run tauri build    # 生产构建
 ```
+
+### 自动化发布
+
+GitHub Actions 现已收敛为标准三段式流程：
+
+- `CI`：测试和编译检查
+- `Package Bundles`：手动打包并上传 workflow artifacts，不创建 Release
+- `Release`：基于版本 tag 的正式发版
+
+完整流程、目标平台矩阵和所需 secrets 见 [Release Automation](release-automation.md)。
 
 ### Chrome 扩展
 

@@ -7,6 +7,13 @@ fn clip_server_status() -> String {
     clip_server::get_daemon_status().to_string()
 }
 
+#[tauri::command]
+fn take_pending_ingest_requests(
+    project_path: Option<String>,
+) -> Vec<clip_server::PendingIngestRequest> {
+    clip_server::take_pending_ingest_requests(project_path.as_deref())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     clip_server::start_clip_server();
@@ -25,9 +32,13 @@ pub fn run() {
             commands::fs::delete_file,
             commands::fs::find_related_wiki_pages,
             commands::fs::create_directory,
+            commands::fs::list_source_documents,
             commands::project::create_project,
             commands::project::open_project,
             clip_server_status,
+            take_pending_ingest_requests,
+            commands::knowledge_base::knowledge_base_query,
+            commands::knowledge_base::knowledge_base_document,
             commands::vectorstore::vector_upsert,
             commands::vectorstore::vector_search,
             commands::vectorstore::vector_delete,
@@ -67,7 +78,11 @@ pub fn run() {
         .expect("error while building tauri application")
         .run(|app, event| {
             #[cfg(target_os = "macos")]
-            if let tauri::RunEvent::Reopen { has_visible_windows, .. } = event {
+            if let tauri::RunEvent::Reopen {
+                has_visible_windows,
+                ..
+            } = event
+            {
                 if !has_visible_windows {
                     use tauri::Manager;
                     if let Some(window) = app.get_webview_window("main") {

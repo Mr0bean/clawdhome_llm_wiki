@@ -63,11 +63,23 @@ export async function enqueueIngest(
   folderContext: string = "",
 ): Promise<string> {
   const pp = normalizePath(projectPath)
+  const normalizedSourcePath = normalizePath(sourcePath)
   currentProjectPath = pp
+
+  const existingPending = queue.find((task) =>
+    task.sourcePath === normalizedSourcePath && task.status === "pending"
+  )
+  if (existingPending) {
+    existingPending.folderContext = folderContext || existingPending.folderContext
+    existingPending.addedAt = Date.now()
+    await saveQueue(pp)
+    processNext(pp)
+    return existingPending.id
+  }
 
   const task: IngestTask = {
     id: generateId(),
-    sourcePath,
+    sourcePath: normalizedSourcePath,
     folderContext,
     status: "pending",
     addedAt: Date.now(),

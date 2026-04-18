@@ -374,13 +374,23 @@ Download from [Releases](https://github.com/nashsu/llm_wiki/releases):
 ### Build from Source
 
 ```bash
-# Prerequisites: Node.js 20+, Rust 1.70+
+# Prerequisites: Node.js 20+, Rust 1.91+
 git clone https://github.com/nashsu/llm_wiki.git
 cd llm_wiki
-npm install
+npm ci
 npm run tauri dev      # Development
 npm run tauri build    # Production build
 ```
+
+### Release Automation
+
+GitHub Actions now uses a standardized three-stage pipeline:
+
+- `CI` for tests and compile checks
+- `Package Bundles` for manual artifact builds without creating a release
+- `Release` for tagged production releases
+
+See [Release Automation](release-automation.md) for the full process, target matrix, and required secrets.
 
 ### Chrome Extension
 

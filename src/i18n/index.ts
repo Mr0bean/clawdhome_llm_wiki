@@ -8,8 +8,9 @@ i18n.use(initReactI18next).init({
     en: { translation: en },
     zh: { translation: zh },
   },
-  lng: "en",
-  fallbackLng: "en",
+  // 默认中文；若中文缺失键再回退英文
+  lng: "zh",
+  fallbackLng: ["zh", "en"],
   interpolation: { escapeValue: false },
 })
 
